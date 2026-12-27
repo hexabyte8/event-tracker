@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from event_tracker.config import load_config, location_city, web_url
-from event_tracker.crawler import FetchError, Fetcher, MAX_RESPONSE_BYTES, crawl, parse_page
+from event_tracker.crawler import FetchError, Fetcher, MAX_RESPONSE_BYTES, SkippedLink, crawl, parse_page, retry_after_seconds
 from event_tracker.store import find_events, save_events
 from event_tracker.web import create_app
 
@@ -139,6 +139,36 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(crawl(self.config, self.db, fetcher), (0, 2))
         self.assertEqual(fetcher.fetch.call_count, 2)
         self.assertEqual(len(find_events(self.db, ["London"])), 1)
+
+    def test_only_discovered_unusable_links_are_skipped(self):
+        config = {**self.config, "cities": [self.config["cities"][0]]}
+        fetcher = Mock(delay=1)
+
+        def fetch(url, allowed=None):
+            if url.endswith("/robots.txt"):
+                return None, url
+            if url.endswith("/events"):
+                return '<a href="/detail">Detail</a>', url
+            raise SkippedLink("cross-origin redirect")
+
+        fetcher.fetch.side_effect = fetch
+        self.assertEqual(crawl(config, self.db, fetcher), (0, 0))
+
+        def fetch_source(url, allowed=None):
+            if url.endswith("/robots.txt"):
+                return None, url
+            raise SkippedLink("unsupported")
+
+        fetcher.fetch.side_effect = fetch_source
+        self.assertEqual(crawl(config, self.db, fetcher), (0, 1))
+
+        def fetch_failed_link(url, allowed=None):
+            if url.endswith("/detail"):
+                raise FetchError("HTTP 429")
+            return fetch(url, allowed)
+
+        fetcher.fetch.side_effect = fetch_failed_link
+        self.assertEqual(crawl(config, self.db, fetcher), (0, 1))
 
     def test_upsert_search_city_and_past_filters(self):
         events, _ = parse_page(page(), "https://example.org/", "London")
@@ -333,12 +363,13 @@ class NetworkSafetyTests(unittest.TestCase):
             with self.assertRaises(FetchError):
                 Fetcher(0).fetch("https://example.org/")
 
-    def response(self, status=200, body=b"<html></html>", location=None, content_type="text/html"):
+    def response(self, status=200, body=b"<html></html>", location=None, content_type="text/html", retry_after=None):
         response = Mock()
         response.status = status
         response.getheader.side_effect = lambda name, default=None: {
             "Content-Type": content_type,
             "Location": location,
+            "Retry-After": retry_after,
         }.get(name, default)
         response.read.return_value = body
         return response
@@ -365,6 +396,43 @@ class NetworkSafetyTests(unittest.TestCase):
         with self.assertRaises(FetchError):
             Fetcher(0).fetch("https://example.org/")
         self.assertEqual(connection_class.call_count, 1)
+
+    @patch("event_tracker.crawler.time.sleep")
+    @patch("event_tracker.crawler.http.client.HTTPSConnection")
+    @patch("event_tracker.crawler.socket.getaddrinfo")
+    def test_rate_limit_retries_after_server_delay(self, resolve, connection_class, sleep):
+        resolve.return_value = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        connection = connection_class.return_value
+        connection.getresponse.side_effect = [self.response(429, retry_after="2"), self.response()]
+        self.assertEqual(Fetcher(0).fetch("https://example.org/")[0], "<html></html>")
+        self.assertEqual(connection.getresponse.call_count, 2)
+        sleep.assert_any_call(2)
+        self.assertEqual(connection.close.call_count, 2)
+
+    @patch("event_tracker.crawler.time.sleep")
+    @patch("event_tracker.crawler.http.client.HTTPSConnection")
+    @patch("event_tracker.crawler.socket.getaddrinfo")
+    def test_rate_limit_remains_an_error_when_exhausted_or_too_long(self, resolve, connection_class, sleep):
+        resolve.return_value = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        connection = connection_class.return_value
+        connection.getresponse.return_value = self.response(429)
+        with self.assertRaisesRegex(FetchError, "HTTP 429"):
+            Fetcher(0).fetch("https://example.org/")
+        self.assertEqual(connection.getresponse.call_count, 3)
+        sleep.assert_any_call(5)
+        sleep.assert_any_call(10)
+
+        connection.getresponse.reset_mock()
+        connection.getresponse.return_value = self.response(429, retry_after="61")
+        with self.assertRaisesRegex(FetchError, "HTTP 429"):
+            Fetcher(0).fetch("https://example.org/")
+        self.assertEqual(connection.getresponse.call_count, 1)
+
+    def test_retry_after_accepts_dates_and_rejects_bad_headers(self):
+        self.assertEqual(retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT"), 0)
+        self.assertEqual(retry_after_seconds("0002"), 2)
+        self.assertGreater(retry_after_seconds("9" * 5000), 60)
+        self.assertIsNone(retry_after_seconds("invalid"))
 
     @patch("event_tracker.crawler.http.client.HTTPSConnection")
     @patch("event_tracker.crawler.socket.getaddrinfo")

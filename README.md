@@ -66,6 +66,11 @@ seconds and responses are limited to 2 MiB. Respect each site's terms and rights
 to event descriptions and images. Images are linked, not copied; loading them
 contacts the original image host.
 
+HTTP 429 responses are retried up to twice, respecting `Retry-After` up to 60
+seconds; longer delays and exhausted retries fail the crawl. Discovered links
+that redirect across origins or return unsupported content are skipped, while
+the same errors on configured sources still fail the crawl.
+
 ## Run locally
 
 Python 3.12+:
