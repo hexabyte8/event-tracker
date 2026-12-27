@@ -5,8 +5,9 @@ import logging
 import socket
 import time
 from collections import deque
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from email.message import Message
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
 
@@ -18,6 +19,8 @@ from .store import save_events
 LOGGER = logging.getLogger(__name__)
 USER_AGENT = "EventTracker/1.0"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_RATE_LIMIT_RETRIES = 2
+MAX_RETRY_DELAY = 60
 EVENT_TYPES = {
     "Event", "BusinessEvent", "ChildrensEvent", "ComedyEvent", "CourseInstance",
     "DanceEvent", "DeliveryEvent", "EducationEvent", "ExhibitionEvent",
@@ -36,17 +39,55 @@ class FetchError(ValueError):
     pass
 
 
+class SkippedLink(FetchError):
+    pass
+
+
+class RateLimitError(FetchError):
+    def __init__(self, retry_after):
+        super().__init__("HTTP 429")
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(value):
+    if not value:
+        return None
+    if value.isascii() and value.isdigit():
+        digits = value.lstrip("0")
+        if len(digits) > 3:
+            return MAX_RETRY_DELAY + 1
+        return int(digits or "0")
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            return None
+        return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class Fetcher:
     def __init__(self, delay=1):
         self.delay = delay
         self.last_request = 0
 
     def fetch(self, url, allowed=None):
+        for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+            try:
+                return self._fetch(url, allowed)
+            except RateLimitError as error:
+                delay = error.retry_after if error.retry_after is not None else 5 * (2 ** attempt)
+                if attempt == MAX_RATE_LIMIT_RETRIES or delay > MAX_RETRY_DELAY:
+                    raise
+                LOGGER.warning("Rate limited fetching %s; retrying in %s seconds", url, delay)
+                time.sleep(delay)
+
+    def _fetch(self, url, allowed=None):
         initial_origin = origin(url)
         for _ in range(4):
             url = web_url(url)
             if not url or origin(url) != initial_origin:
-                raise FetchError("Invalid URL or cross-origin redirect.")
+                raise SkippedLink("Invalid URL or cross-origin redirect.")
             if allowed is not None and not allowed(USER_AGENT, url):
                 raise FetchError("Disallowed by robots.txt.")
             parts = urlsplit(url)
@@ -82,13 +123,15 @@ class Fetcher:
                     continue
                 if response.status == 404:
                     return None, url
+                if response.status == 429:
+                    raise RateLimitError(retry_after_seconds(response.getheader("Retry-After")))
                 if response.status != 200:
                     raise FetchError(f"HTTP {response.status}")
                 content_header = Message()
                 content_header["Content-Type"] = response.getheader("Content-Type", "")
                 content_type = content_header.get_content_type()
                 if content_type not in ("text/html", "application/xhtml+xml", "application/ld+json", "application/json", "text/plain"):
-                    raise FetchError("Unsupported content type.")
+                    raise SkippedLink("Unsupported content type.")
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise FetchError("Response exceeds size limit.")
@@ -250,6 +293,12 @@ def crawl(config, db_path, fetcher=None):
                             if link not in visited and link not in queued:
                                 queue.append((link, depth + 1))
                                 queued.add(link)
+                except SkippedLink as error:
+                    if depth:
+                        LOGGER.info("Skipping discovered link %s: %s", url, error)
+                    else:
+                        LOGGER.warning("Could not crawl %s: %s", url, error)
+                        errors += 1
                 except (OSError, ValueError, http.client.HTTPException, RecursionError) as error:
                     LOGGER.warning("Could not crawl %s: %s", url, error)
                     errors += 1
